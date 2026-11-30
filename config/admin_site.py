@@ -1,18 +1,15 @@
 """
 Custom Django Admin site backed by GitHub OAuth login.
 
-The default admin login form (username/password) is disabled. Any unauthenticated
-visitor to the admin is redirected to the GitHub OAuth begin endpoint that
-``social_django`` exposes; authenticated but non-staff users get a dedicated
-no-permission page instead of an empty login form.
+Anonymous visitors see a form that starts GitHub OAuth. Authenticated non-staff
+users see a dedicated no-permission page.
 """
-
-from urllib.parse import urlencode
 
 from django.contrib.admin.sites import AdminSite
 from django.http import HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
+from django.utils.cache import add_never_cache_headers
 
 
 class GitHubAdminSite(AdminSite):
@@ -24,12 +21,12 @@ class GitHubAdminSite(AdminSite):
 
     def login(self, request, extra_context=None):
         """
-        Replace the username/password form with a GitHub OAuth redirect.
+        Replace the username/password form with a GitHub OAuth form.
 
         - Already-authenticated staff users are sent to the admin index.
         - Authenticated non-staff users see ``admin/no_permission.html``.
-        - Anonymous users are redirected to ``social:begin`` for ``github``
-          with the original ``next`` URL preserved.
+        - Anonymous users can submit a form to start GitHub OAuth with the
+          original ``next`` URL preserved.
         """
         if request.user.is_authenticated:
             if self.has_permission(request):
@@ -47,6 +44,15 @@ class GitHubAdminSite(AdminSite):
             or request.POST.get("next")
             or reverse(f"{self.name}:index", current_app=self.name)
         )
-        oauth_begin_url = reverse("social:begin", args=["github"])
-        params = urlencode({"next": next_url})
-        return HttpResponseRedirect(f"{oauth_begin_url}?{params}")
+        response = render(
+            request,
+            "admin/social_login.html",
+            {
+                **self.each_context(request),
+                "title": "登录",
+                "action": reverse("social:begin", args=["github"]),
+                "next_url": next_url,
+            },
+        )
+        add_never_cache_headers(response)
+        return response

@@ -1,0 +1,22 @@
+{% extends "admin/base_site.html" %}
+{% load static %}
+
+{% block extrastyle %}
+    {{ block.super }}
+    <link rel="stylesheet" href="{% static 'admin/css/login.css' %}">
+{% endblock extrastyle %}
+
+{% block bodyclass %}{{ block.super }} login{% endblock bodyclass %}
+{% block nav-sidebar %}{% endblock nav-sidebar %}
+{% block nav-breadcrumbs %}{% endblock nav-breadcrumbs %}
+{% block content_title %}{% endblock content_title %}
+
+{% block content %}
+    <form method="post" action="{{ action }}">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{{ next_url }}">
+        <div class="submit-row">
+            <input type="submit" value="使用 GitHub 登录">
+        </div>
+    </form>
+{% endblock content %}

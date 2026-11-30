@@ -8,7 +8,8 @@ import jwt
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache.backends.redis import RedisCache
-from django.test import TestCase, override_settings
+from django.test import Client, TestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
 from social_django.models import UserSocialAuth
 
@@ -346,18 +347,100 @@ class ApiV1AuthTests(TestCase):
     )
     def test_atomgit_login_can_only_start_from_cn_frontend(self):
         """The global frontend must not be able to start an AtomGit login."""
-        global_response = self.client.get(
-            "/api/v1/auth/social/atomgit/start?frontend_site=global",
-            HTTP_REFERER="https://open-share.com/login",
-        )
-        cn_response = self.client.get(
+        global_response = self.client.post(
             "/api/v1/auth/social/atomgit/start?frontend_site=cn",
-            HTTP_REFERER="https://open-share.cn/login",
+            HTTP_ORIGIN="https://open-share.com",
+        )
+        cn_response = self.client.post(
+            "/api/v1/auth/social/atomgit/start?frontend_site=cn",
+            HTTP_ORIGIN="https://open-share.cn",
         )
 
         self.assertEqual(global_response.status_code, 404)
         self.assertEqual(global_response.json()["code"], "provider_not_available")
-        self.assertEqual(cn_response.status_code, 302)
+        self.assertEqual(cn_response.status_code, 303)
+
+    @override_settings(
+        FRONTEND_CN_APP_URL="https://open-share.cn",
+        FRONTEND_GLOBAL_APP_URL="https://open-share.com",
+        SOCIAL_AUTH_GITHUB_KEY="github-key",
+        SOCIAL_AUTH_GITHUB_SECRET="secret",
+        SOCIAL_AUTH_ATOMGIT_KEY="atomgit-key",
+        SOCIAL_AUTH_ATOMGIT_SECRET="secret",
+    )
+    def test_social_login_post_redirects_to_provider_authorization(self):
+        """A trusted frontend form starts OAuth without a backend page or CSRF cookie."""
+        providers = (
+            (
+                "github",
+                "global",
+                "https://open-share.com",
+                "github.com",
+                "/login/oauth/authorize",
+            ),
+            (
+                "atomgit",
+                "cn",
+                "https://open-share.cn",
+                "atomgit.com",
+                "/oauth/authorize",
+            ),
+        )
+        for provider, site, frontend_url, host, authorize_path in providers:
+            with self.subTest(provider=provider):
+                client = Client(enforce_csrf_checks=True)
+                start_path = (
+                    f"/api/v1/auth/social/{provider}/start?frontend_site={site}"
+                )
+                callback = f"/api/v1/auth/social/{provider}/callback"
+                self.assertEqual(
+                    client.get(start_path, HTTP_ORIGIN=frontend_url).status_code, 405
+                )
+
+                response = client.post(
+                    f"{start_path}&next=https://other.example",
+                    {"next": "https://other.example"},
+                    HTTP_ORIGIN=frontend_url,
+                )
+
+                self.assertEqual(response.status_code, 303)
+                authorization = urlparse(response.url)
+                self.assertEqual(
+                    (authorization.scheme, authorization.netloc, authorization.path),
+                    ("https", host, authorize_path),
+                )
+                self.assertTrue(parse_qs(authorization.query)["state"][0])
+                self.assertEqual(client.session[FRONTEND_SITE_SESSION_KEY], site)
+                self.assertEqual(client.session["next"], callback)
+
+    @override_settings(
+        SOCIAL_AUTH_GITHUB_KEY="github-key", SOCIAL_AUTH_GITHUB_SECRET="secret"
+    )
+    def test_admin_login_form_preserves_requested_page(self):
+        """The admin uses the same POST handoff and returns to the requested admin page."""
+        client = Client(enforce_csrf_checks=True)
+        expected_next = reverse("admin:accounts_user_changelist")
+        form = client.get(reverse("admin:login"), {"next": expected_next})
+        begin_path = reverse("social:begin", args=["github"])
+        self.assertContains(form, f'<form method="post" action="{begin_path}">')
+        self.assertContains(
+            form, f'<input type="hidden" name="next" value="{expected_next}">'
+        )
+        self.assertEqual(
+            client.post(begin_path, {"next": expected_next}).status_code, 403
+        )
+
+        response = client.post(
+            begin_path,
+            {
+                "next": expected_next,
+                "csrfmiddlewaretoken": str(form.context["csrf_token"]),
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(urlparse(response.url).netloc, "github.com")
+        self.assertEqual(client.session["next"], expected_next)
 
     @override_settings(
         FRONTEND_CN_APP_URL="https://open-share.cn",
@@ -365,15 +448,45 @@ class ApiV1AuthTests(TestCase):
         SOCIAL_AUTH_GITHUB_KEY="key",
         SOCIAL_AUTH_GITHUB_SECRET="secret",
     )
-    def test_social_login_rejects_an_untrusted_frontend_origin(self):
-        """An explicit site marker must not override an unknown browser origin."""
-        response = self.client.get(
-            "/api/v1/auth/social/github/start?frontend_site=cn",
-            HTTP_REFERER="https://attacker.example/login",
+    def test_social_login_requires_an_exact_trusted_browser_origin(self):
+        """Neither the site marker nor the Referer can authorize this POST."""
+        for origin in (
+            None,
+            "null",
+            "https://other.example",
+            "https://open-share.cn:1234",
+            "http://[",
+        ):
+            with self.subTest(origin=origin):
+                headers = {"Referer": "https://open-share.cn/login"}
+                if origin is not None:
+                    headers["Origin"] = origin
+                response = self.client.post(
+                    "/api/v1/auth/social/github/start?frontend_site=cn",
+                    {"access_token": create_access_token(self.user)},
+                    headers=headers,
+                )
+
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(response.json()["code"], "frontend_site_not_allowed")
+                self.assertNotIn(settings.SESSION_COOKIE_NAME, response.cookies)
+
+    @override_settings(
+        CORS_ALLOWED_ORIGINS=["http://127.0.0.1:5173"],
+        FRONTEND_CN_APP_URL="http://localhost:5173",
+        FRONTEND_GLOBAL_APP_URL="https://open-share.com",
+        SOCIAL_AUTH_GITHUB_KEY="key",
+        SOCIAL_AUTH_GITHUB_SECRET="secret",
+    )
+    def test_local_login_uses_the_frontend_build_marker(self):
+        """Local development may start authorization for either frontend build."""
+        response = self.client.post(
+            "/api/v1/auth/social/github/start?frontend_site=global",
+            HTTP_ORIGIN="http://127.0.0.1:5173",
         )
 
-        self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.json()["code"], "frontend_site_not_allowed")
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(self.client.session[FRONTEND_SITE_SESSION_KEY], "global")
 
     @override_settings(
         FRONTEND_CN_APP_URL="https://open-share.cn",

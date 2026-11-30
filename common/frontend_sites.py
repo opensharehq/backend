@@ -71,7 +71,10 @@ def _url_origin(value: str | None) -> str | None:
     """Normalize an absolute URL to its lower-cased scheme and authority."""
     if not value:
         return None
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return None
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
@@ -155,3 +158,19 @@ def request_frontend_site(request: HttpRequest) -> FrontendSite | None:
     if value is not None:
         return parse_frontend_site(value)
     return frontend_site_from_request(request)
+
+
+def frontend_site_from_oauth_post(request: HttpRequest) -> FrontendSite | None:
+    """Require an exact trusted browser Origin before starting an OAuth session."""
+    origin = request.headers.get("Origin")
+    if not origin or _url_origin(origin) != origin:
+        return None
+
+    canonical_origins = {f"https://{host}" for host in _CANONICAL_HOSTS}
+    configured_origins = {_url_origin(frontend_app_url(site)) for site in FrontendSite}
+    if origin not in canonical_origins | configured_origins and not _is_allowed_origin(
+        origin
+    ):
+        return None
+
+    return frontend_site_from_request(request, allow_query_marker=True)

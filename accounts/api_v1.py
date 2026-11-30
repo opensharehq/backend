@@ -6,21 +6,19 @@ from __future__ import annotations
 import logging
 from functools import lru_cache
 from typing import Any
-from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib.auth import get_user_model, logout
 from django.contrib.auth import login as django_login
 from django.http import HttpRequest, HttpResponseRedirect
-from django.urls import reverse
-from ninja import Router, Schema
+from ninja import Form, Router, Schema
 from ninja.security import HttpBearer
 from social_django.models import UserSocialAuth
 
 from common.frontend_sites import (
     FRONTEND_SITE_SESSION_KEY,
     FrontendSite,
-    frontend_site_from_request,
+    frontend_site_from_oauth_post,
     parse_frontend_site,
     request_frontend_site,
 )
@@ -43,6 +41,7 @@ from .services.social_exchange import (
 from .social_auth import (
     FrontendSocialCallbackNotConfigured,
     social_api_callback_path,
+    start_social_authorization,
 )
 from .social_auth import (
     build_frontend_social_callback_url as build_social_callback_url,
@@ -525,23 +524,16 @@ def disconnect_social_account_endpoint(
     )
 
 
-@router.get("/social/{provider}/start")
+@router.post("/social/{provider}/start")
 def social_start_endpoint(
     request: HttpRequest,
     provider: str,
-    access_token: str | None = None,
+    access_token: Form[str | None] = None,
 ):
-    """
-    Start a social-login flow that hands off to the frontend callback.
-
-    When ``access_token`` is provided and resolves to an active user, promote
-    the JWT identity to a Django session so ``social_django`` can recognize
-    the current user and perform *binding* (attaching a new provider to the
-    existing account) instead of treating it as a new signup. SPA clients
-    must pass this query parameter when the user initiates a bind flow from
-    an authenticated page; omitting it yields the regular social-login flow.
-    """
-    frontend_site = frontend_site_from_request(request, allow_query_marker=True)
+    """Start OAuth from a frontend form, optionally binding it to a JWT user."""
+    # A cross-site top-level form cannot rely on Django's SameSite CSRF cookie.
+    # Require an exact trusted Origin before writing any authentication state.
+    frontend_site = frontend_site_from_oauth_post(request)
     if frontend_site is None:
         raise ApiError(
             "frontend_site_not_allowed",
@@ -549,33 +541,23 @@ def social_start_endpoint(
             "The request did not originate from an allowed frontend site.",
         )
     authed_user = None
-    if access_token:
+    if access_token is not None:
         authed_user = get_user_from_access_token(access_token)
         if (
-            authed_user is not None
-            and authed_user.is_active
-            and not authed_user.merged_into_id
+            authed_user is None
+            or not authed_user.is_active
+            or authed_user.merged_into_id
         ):
-            django_login(
-                request,
-                authed_user,
-                backend="django.contrib.auth.backends.ModelBackend",
-            )
-
-    is_binding = bool(
-        authed_user is not None
-        and authed_user.is_active
-        and not authed_user.merged_into_id
-    )
-    _get_provider_or_error(provider, None if is_binding else frontend_site)
+            raise ApiError("invalid_token", 401, "The token is invalid or has expired.")
+    _get_provider_or_error(provider, None if authed_user is not None else frontend_site)
     _build_frontend_social_callback_url(provider, frontend_site)
 
-    session = getattr(request, "session", None)
-    if session is not None:
-        session[FRONTEND_SITE_SESSION_KEY] = frontend_site.value
-
-    query = urlencode({"next": _social_callback_url(provider)})
-    return HttpResponseRedirect(f"{reverse('social:begin', args=[provider])}?{query}")
+    if authed_user is not None:
+        django_login(
+            request, authed_user, backend="django.contrib.auth.backends.ModelBackend"
+        )
+    request.session[FRONTEND_SITE_SESSION_KEY] = frontend_site.value
+    return start_social_authorization(request, provider, _social_callback_url(provider))
 
 
 @router.get("/social/{provider}/callback")

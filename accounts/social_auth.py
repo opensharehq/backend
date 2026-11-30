@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+from http import HTTPStatus
 from urllib.parse import urlencode, urlparse
 
 from django.conf import settings
-from django.http import HttpResponseRedirect
+from django.http import HttpRequest, HttpResponse, HttpResponseRedirect, QueryDict
+from social_django.views import auth as begin_oauth
 
 from common.frontend_sites import (
     FRONTEND_SITE_SESSION_KEY,
@@ -25,6 +27,20 @@ _SOCIAL_AUTH_PATH_SEGMENTS = {"login", "complete", "disconnect"}
 
 class FrontendSocialCallbackNotConfigured(RuntimeError):
     """Raised when the frontend social callback URL cannot be built."""
+
+
+def start_social_authorization(
+    request: HttpRequest, provider: str, next_url: str
+) -> HttpResponse:
+    """Start OAuth after the caller has validated the frontend form's origin."""
+    # The provider integration receives the server-selected callback, without
+    # the form's access token or any caller-supplied OAuth parameters.
+    request.GET = QueryDict()
+    request.POST = QueryDict(urlencode({"next": next_url}))
+    response = begin_oauth(request, provider)
+    if response.status_code == HTTPStatus.FOUND:
+        response.status_code = HTTPStatus.SEE_OTHER
+    return response
 
 
 def social_api_callback_path(provider: str) -> str:

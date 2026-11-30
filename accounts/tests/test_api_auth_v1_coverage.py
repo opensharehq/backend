@@ -6,9 +6,9 @@ from urllib.parse import parse_qs, urlparse
 
 import jwt
 from django.conf import settings
-from django.contrib.auth import get_user_model
+from django.contrib.auth import SESSION_KEY, get_user_model
 from django.core.cache.backends.dummy import DummyCache
-from django.test import RequestFactory, TestCase, override_settings
+from django.test import Client, TestCase, override_settings
 from django.utils import timezone
 from social_django.models import UserSocialAuth
 
@@ -298,6 +298,7 @@ class ApiAuthV1CoverageTests(TestCase):
 
     @override_settings(
         FRONTEND_APP_URL="https://frontend.example",
+        FRONTEND_CN_APP_URL="https://frontend.example",
         FRONTEND_SOCIAL_CALLBACK_PATH="/auth/social/callback",
         SOCIAL_AUTH_GITHUB_KEY="key",
         SOCIAL_AUTH_GITHUB_SECRET="secret",
@@ -305,36 +306,24 @@ class ApiAuthV1CoverageTests(TestCase):
     def test_social_start_and_callback_cover_redirect_branches(self):
         """Social start and callback should cover login, anonymous, and missing provider."""
         api_v1.configured_providers.cache_clear()
-        factory = RequestFactory()
+        start_url = "/api/v1/auth/social/github/start"
+        origin = "https://frontend.example"
         access_token = create_access_token(self.user)
 
-        no_token_request = factory.get("/api/v1/auth/social/github/start")
-        no_token_response = api_v1.social_start_endpoint(
-            no_token_request,
-            provider="github",
+        anonymous_client = Client(enforce_csrf_checks=True)
+        anonymous = anonymous_client.post(
+            f"{start_url}?access_token={access_token}", HTTP_ORIGIN=origin
         )
-        no_token_query = parse_qs(urlparse(no_token_response.url).query)
-        self.assertEqual(
-            no_token_query["next"],
-            ["/api/v1/auth/social/github/callback"],
-        )
+        self.assertEqual(anonymous.status_code, 303)
+        self.assertNotIn(SESSION_KEY, anonymous_client.session)
 
-        with patch("accounts.api_v1.django_login") as login_mock:
-            request = factory.get(
-                f"/api/v1/auth/social/github/start?access_token={access_token}"
-            )
-            response = api_v1.social_start_endpoint(
-                request,
-                provider="github",
-                access_token=access_token,
-            )
-        self.assertEqual(response.status_code, 302)
-        login_mock.assert_called_once()
-        begin_query = parse_qs(urlparse(response.url).query)
-        self.assertEqual(
-            begin_query["next"],
-            ["/api/v1/auth/social/github/callback"],
+        binding_client = Client(enforce_csrf_checks=True)
+        binding = binding_client.post(
+            start_url, {"access_token": access_token}, HTTP_ORIGIN=origin
         )
+        self.assertEqual(binding.status_code, 303)
+        self.assertEqual(binding_client.session[SESSION_KEY], str(self.user.pk))
+        self.assertNotIn("access_token", parse_qs(urlparse(binding.url).query))
 
         inactive = self.User.objects.create_user(
             username="inactive-social-start",
@@ -343,15 +332,13 @@ class ApiAuthV1CoverageTests(TestCase):
         )
         inactive.set_unusable_password()
         inactive.save(update_fields=["password"])
-        with patch("accounts.api_v1.django_login") as inactive_login_mock:
-            inactive_request = factory.get("/api/v1/auth/social/github/start")
-            inactive_response = api_v1.social_start_endpoint(
-                inactive_request,
-                provider="github",
-                access_token=create_access_token(inactive),
-            )
-        self.assertEqual(inactive_response.status_code, 302)
-        inactive_login_mock.assert_not_called()
+        inactive_response = self.client.post(
+            start_url,
+            {"access_token": create_access_token(inactive)},
+            HTTP_ORIGIN=origin,
+        )
+        self.assertEqual(inactive_response.status_code, 401)
+        self.assertEqual(inactive_response.json()["code"], "invalid_token")
 
         callback_response = self.client.get("/api/v1/auth/social/github/callback")
         query = parse_qs(urlparse(callback_response.url).query)
